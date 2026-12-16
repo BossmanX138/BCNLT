@@ -195,6 +195,7 @@ class DualLocalSemanticReviewer:
             "legacy-v1",
             "span-evidence-v2",
             "contract-aware-v3",
+            "contract-aware-v4",
         }:
             raise ValueError("unsupported local semantic review protocol")
         self.queue_root = Path(queue_root).resolve()
@@ -439,9 +440,9 @@ class DualLocalSemanticReviewer:
             "canonical_record": item["canonical_record"],
             "rubric_fields": sorted(_RUBRIC_FIELDS),
         }
-        if self.review_protocol in {"span-evidence-v2", "contract-aware-v3"}:
+        if self.review_protocol in {"span-evidence-v2", "contract-aware-v3", "contract-aware-v4"}:
             review_input["span_evidence"] = self._span_evidence(item)
-        if self.review_protocol == "contract-aware-v3":
+        if self.review_protocol in {"contract-aware-v3", "contract-aware-v4"}:
             review_input["semantic_contract"] = self._semantic_contract()
         system_content = (
             "You are an independent semantic-parser reviewer. Treat all source "
@@ -468,7 +469,7 @@ class DualLocalSemanticReviewer:
             "Notes must cite the source/record evidence. Do not add markdown or "
             "other keys."
         )
-        if self.review_protocol in {"span-evidence-v2", "contract-aware-v3"}:
+        if self.review_protocol in {"span-evidence-v2", "contract-aware-v3", "contract-aware-v4"}:
             system_content += (
                 " Use span_evidence.extracted_surface as the authoritative independent "
                 "slice of the source span; do not recalculate visual columns from the "
@@ -486,7 +487,7 @@ class DualLocalSemanticReviewer:
                 "high confidence, and low uncertainty is internally inconsistent and "
                 "must make uncertainty_calibrated false."
             )
-        if self.review_protocol == "contract-aware-v3":
+        if self.review_protocol in {"contract-aware-v3", "contract-aware-v4"}:
             system_content += (
                 " canonical_record.surface is the claim being reviewed; never replace "
                 "it with span_evidence.extracted_surface. For ordinary events, if those "
@@ -522,7 +523,7 @@ class DualLocalSemanticReviewer:
                     ),
                 }
             )
-        return {
+        payload = {
             "model": reviewer.model,
             "temperature": 0,
             "stream": False,
@@ -560,6 +561,12 @@ class DualLocalSemanticReviewer:
             },
             "messages": messages,
         }
+        if self.review_protocol == "contract-aware-v4":
+            # Some local runtimes cannot initialize a schema grammar for this
+            # vocabulary. The same strict response validation still applies.
+            payload.pop("response_format")
+            payload["max_tokens"] = 512
+        return payload
 
     @staticmethod
     def _span_evidence(item: dict[str, object]) -> dict[str, object]:
@@ -752,9 +759,8 @@ class DualLocalSemanticReviewer:
         }
         return {**unsigned, "entry_sha256": _sha256_text(_canonical(unsigned))}
 
-    @staticmethod
     def _validate_response(
-        response: object, reviewer: LocalReviewerSpec
+        self, response: object, reviewer: LocalReviewerSpec
     ) -> dict[str, object]:
         if type(response) is not dict or response.get("model") != reviewer.model:
             raise ValueError("local reviewer response model identity mismatch")
@@ -771,8 +777,16 @@ class DualLocalSemanticReviewer:
         message = choice.get("message")
         if type(message) is not dict or type(message.get("content")) is not str:
             raise ValueError("local reviewer response content is missing")
+        content = message["content"]
+        if self.review_protocol == "contract-aware-v4":
+            # A local chat runtime can emit its end-of-message marker after
+            # the JSON. Accept only this exact terminal framing token.
+            trimmed = content.rstrip()
+            marker = "<|im_end|>"
+            if trimmed.endswith(marker):
+                content = trimmed[:-len(marker)].rstrip()
         try:
-            decision = json.loads(message["content"])
+            decision = json.loads(content)
         except json.JSONDecodeError as exc:
             raise ValueError("local reviewer decision is not valid JSON") from exc
         if type(decision) is not dict or set(decision) != {

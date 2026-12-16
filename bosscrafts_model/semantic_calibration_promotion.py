@@ -22,6 +22,9 @@ from .strict_uncertainty_acceptance import (
 _DATASET_SCHEMA = "bosscrafts-semantic-calibration-dataset-v1"
 _OBSERVATION_SCHEMA = "bosscrafts-semantic-uncertainty-observation-v1"
 _PROMOTION_SCHEMA = "bosscrafts-semantic-calibration-promotion-v1"
+_FROZEN_V3_MANIFEST_SHA256 = (
+    "35adbb81f349aece7b3b8f6ae7198408bcdea70d25f79fde279149e8e59896c8"
+)
 _PROJECT_ROOT = Path(__file__).resolve().parents[1]
 _CONTAINED_PACKAGE_ROOT = (
     _PROJECT_ROOT
@@ -231,13 +234,14 @@ def promote_semantic_uncertainty(
     output_root: str | Path,
     *,
     policy: SemanticCalibrationPromotionPolicy,
+    expected_dataset_manifest_sha256: str | None = None,
 ) -> SemanticCalibrationPromotionResult:
     if type(policy) is not SemanticCalibrationPromotionPolicy:
         raise TypeError("policy must be SemanticCalibrationPromotionPolicy")
     dataset_path = Path(dataset_root).resolve()
     output_path = Path(output_root).resolve()
-    output_path.mkdir(parents=True, exist_ok=True)
     manifest = _load_manifest(dataset_path / "manifest.json")
+    _verify_dataset_pin(dataset_path, manifest, expected_dataset_manifest_sha256)
     if manifest.get("schema_version") != _DATASET_SCHEMA:
         raise ValueError("semantic calibration dataset schema mismatch")
     if manifest.get("calibration_ready") is not True:
@@ -261,6 +265,7 @@ def promote_semantic_uncertainty(
     if calibration_ids.intersection(heldout_ids):
         raise ValueError("calibration and held-out observation identities overlap")
 
+    output_path.mkdir(parents=True, exist_ok=True)
     calibrator = fit_uncertainty_calibrator(
         calibration_rows,
         parser_runtime_identity_sha256=str(
@@ -329,6 +334,50 @@ def promote_semantic_uncertainty(
         strict_receipt_sha256=strict_receipt.receipt_sha256,
         manifest_sha256=manifest_sha256,
     )
+
+
+def _verify_dataset_pin(
+    root: Path, manifest: dict[str, object], expected: str | None
+) -> None:
+    """Require an independent pin, with the original frozen V3 pin built in."""
+    if expected is None:
+        expected = _FROZEN_V3_MANIFEST_SHA256
+    supplementary = any(
+        key in manifest
+        for key in (
+            "supplementary_evidence",
+            "source_base_manifest_sha256",
+            "reviewer_registry_sha256",
+            "cohort_sha256",
+            "supplementary_findings_sha256",
+        )
+    )
+    if (
+        type(expected) is not str
+        or len(expected) != 64
+        or any(c not in "0123456789abcdef" for c in expected)
+        or manifest.get("manifest_sha256") != expected
+    ):
+        raise ValueError("pinned dataset manifest identity mismatch")
+    if not supplementary:
+        return
+    evidence = manifest.get("supplementary_evidence")
+    expected_names = {
+        "reviewer_registry.json": "reviewer_registry_sha256",
+        "review_cohort.json": "cohort_sha256",
+        "signed_findings.jsonl": "supplementary_findings_sha256",
+    }
+    if type(evidence) is not dict or set(evidence) != set(expected_names):
+        raise ValueError("supplementary evidence inventory mismatch")
+    for filename, key in expected_names.items():
+        if evidence[filename] != manifest.get(key):
+            raise ValueError("supplementary evidence identity mismatch")
+        try:
+            actual = _digest_bytes((root / filename).read_bytes())
+        except OSError as exc:
+            raise ValueError("supplementary evidence is unavailable") from exc
+        if actual != evidence[filename]:
+            raise ValueError("supplementary evidence SHA-256 mismatch")
 
 
 def _load_manifest(path: Path) -> dict[str, object]:

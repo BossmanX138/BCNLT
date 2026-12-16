@@ -4,16 +4,15 @@ import hashlib
 import importlib
 import importlib.util
 import json
-from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from pathlib import Path
 
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from runtime_import import select_bcnlt_runtime
-
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 select_bcnlt_runtime(
@@ -21,6 +20,7 @@ select_bcnlt_runtime(
 )
 
 from bcnlt.uncertainty_calibration import CalibrationThresholds
+
 from bosscrafts_model.strict_uncertainty_acceptance import StrictUncertaintyPolicy
 
 
@@ -100,6 +100,7 @@ def _dataset(root: Path, *, all_incorrect: bool = False):
     (root / "manifest.json").write_text(
         f"{_canonical(manifest)}\n", encoding="utf-8", newline="\n"
     )
+    return manifest["manifest_sha256"]
 
 
 def _policy(feature):
@@ -124,9 +125,10 @@ def _policy(feature):
 def test_promotes_calibration_only_when_contained_and_strict_gates_pass():
     feature = _feature()
     with tempfile.TemporaryDirectory() as dataset_dir, tempfile.TemporaryDirectory() as output_dir:
-        _dataset(Path(dataset_dir))
+        pin = _dataset(Path(dataset_dir))
         result = feature.promote_semantic_uncertainty(
-            dataset_dir, output_dir, policy=_policy(feature)
+            dataset_dir, output_dir, policy=_policy(feature),
+            expected_dataset_manifest_sha256=pin,
         )
         assert result.promoted is True
         assert result.failure_codes == ()
@@ -145,7 +147,7 @@ def test_promotes_calibration_only_when_contained_and_strict_gates_pass():
 def test_strict_selective_gate_can_veto_contained_calibration():
     feature = _feature()
     with tempfile.TemporaryDirectory() as dataset_dir, tempfile.TemporaryDirectory() as output_dir:
-        _dataset(Path(dataset_dir), all_incorrect=True)
+        pin = _dataset(Path(dataset_dir), all_incorrect=True)
         policy = feature.SemanticCalibrationPromotionPolicy(
             contained_thresholds=CalibrationThresholds(
                 minimum_heldout_samples=40,
@@ -158,7 +160,8 @@ def test_strict_selective_gate_can_veto_contained_calibration():
             strict_policy=_policy(feature).strict_policy,
         )
         result = feature.promote_semantic_uncertainty(
-            dataset_dir, output_dir, policy=policy
+            dataset_dir, output_dir, policy=policy,
+            expected_dataset_manifest_sha256=pin,
         )
         assert result.promoted is False
         assert "global_selective_coverage_below_threshold" in result.failure_codes
@@ -168,10 +171,21 @@ def test_tampered_dataset_is_rejected_before_calibration():
     feature = _feature()
     with tempfile.TemporaryDirectory() as dataset_dir, tempfile.TemporaryDirectory() as output_dir:
         root = Path(dataset_dir)
-        _dataset(root)
+        pin = _dataset(root)
         with (root / "heldout_observations.jsonl").open("a", encoding="utf-8") as handle:
             handle.write("{}\n")
         with pytest.raises(ValueError, match="heldout observations SHA-256"):
+            feature.promote_semantic_uncertainty(
+                dataset_dir, output_dir, policy=_policy(feature),
+                expected_dataset_manifest_sha256=pin,
+            )
+
+
+def test_unpinned_non_v3_dataset_is_rejected():
+    feature = _feature()
+    with tempfile.TemporaryDirectory() as dataset_dir, tempfile.TemporaryDirectory() as output_dir:
+        _dataset(Path(dataset_dir))
+        with pytest.raises(ValueError, match="pinned dataset manifest identity mismatch"):
             feature.promote_semantic_uncertainty(
                 dataset_dir, output_dir, policy=_policy(feature)
             )

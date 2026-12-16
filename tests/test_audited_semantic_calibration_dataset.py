@@ -359,6 +359,7 @@ def test_built_dataset_is_accepted_by_existing_promotion_pipeline(
                 maximum_per_language_selective_error_rate_at_025=1.0,
             ),
         ),
+        expected_dataset_manifest_sha256=result.manifest_sha256,
     )
 
     assert promotion.promoted is True

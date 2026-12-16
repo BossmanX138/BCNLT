@@ -3,11 +3,10 @@ from __future__ import annotations
 
 import argparse
 import json
-from pathlib import Path
 import sys
+from pathlib import Path
 
 import torch
-
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
@@ -34,13 +33,13 @@ from bosscrafts_model.inference_protocol import (
     task_end_token_id,
 )
 from bosscrafts_model.model import EngineeringModel
+from bosscrafts_model.pantheon_stages import ARCHITECTURE, ThreeStagePantheon
 from bosscrafts_model.resumable_task_packing import (
     ResumableTaskDataset,
     audit_task_database,
 )
 from bosscrafts_model.tokenizer import NativeTokenizerBinding, bound_native_65k_config
 from bosscrafts_model.training_checkpoint import load_model_checkpoint_for_inference
-
 
 DEFAULT_DATABASE = (
     PROJECT_ROOT
@@ -70,6 +69,8 @@ def main() -> int:
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
     parser.add_argument("--dtype", choices=("float32", "bfloat16"), default="float32")
     parser.add_argument("--full-model", action="store_true")
+    parser.add_argument("--architecture", choices=("engineering", ARCHITECTURE), default="engineering")
+    parser.add_argument("--stage-devices", help="Three comma separated devices for staged Pantheon")
     prompt_source = parser.add_mutually_exclusive_group(required=True)
     prompt_source.add_argument("--prompt")
     prompt_source.add_argument("--heldout-family", choices=INFERENCE_TASKS[1:])
@@ -78,6 +79,20 @@ def main() -> int:
     parser.add_argument("--max-new-tokens", type=int, default=32)
     parser.add_argument("--output", type=Path)
     arguments = parser.parse_args()
+    if arguments.stage_devices and arguments.architecture != ARCHITECTURE:
+        parser.error("--stage-devices requires staged Pantheon")
+    placement = None
+    if arguments.stage_devices:
+        try:
+            placement = tuple(torch.device(item.strip()) for item in arguments.stage_devices.split(","))
+        except (RuntimeError, ValueError) as error:
+            parser.error(f"invalid stage device: {error}")
+        if len(placement) != 3 or placement[0].type != arguments.device:
+            parser.error("three stage devices are required and the first must match --device")
+        if any(device.type not in ("cpu", "cuda") for device in placement):
+            parser.error("stage devices must be CPU or CUDA")
+        if any(device.type == "cuda" for device in placement) and not torch.cuda.is_available():
+            parser.error("CUDA stage requested but unavailable")
     if not 1 <= arguments.max_new_tokens <= 256:
         parser.error("max-new-tokens must be between 1 and 256")
     if arguments.prompt is not None and not arguments.prompt:
@@ -110,7 +125,15 @@ def main() -> int:
         )
     device = torch.device(arguments.device)
     dtype = torch.float32 if arguments.dtype == "float32" else torch.bfloat16
-    model = EngineeringModel(config).to(device=device, dtype=dtype).eval()
+    if arguments.architecture == ARCHITECTURE:
+        devices = placement or (device, device, device)
+        model = ThreeStagePantheon.initialize_on_devices(
+            config, (devices[0], devices[1], devices[2]), dtype
+        ).eval()
+        fingerprint = model.fingerprint()
+    else:
+        model = EngineeringModel(config).to(device=device, dtype=dtype).eval()
+        fingerprint = config.fingerprint()
     state = load_model_checkpoint_for_inference(
         arguments.checkpoint,
         model,
@@ -118,7 +141,7 @@ def main() -> int:
             checkpoint_task_audit.database_identity_sha256
         ),
         expected_binding_sha256=binding.binding_sha256,
-        expected_model_fingerprint=config.fingerprint(),
+        expected_model_fingerprint=fingerprint,
     )
     task = arguments.heldout_family or arguments.task or "raw"
     heldout_case = None
@@ -192,7 +215,8 @@ def main() -> int:
         "heldout_target_token_accuracy": (
             heldout_correct / len(expected_ids) if expected_ids is not None else None
         ),
-        "model_fingerprint": config.fingerprint(),
+        "model_fingerprint": fingerprint,
+        "architecture": arguments.architecture,
         "new_token_count": len(new_ids),
         "new_token_ids": new_ids,
         "prompt_token_count": len(prompt_ids),

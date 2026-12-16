@@ -225,6 +225,7 @@ class SemanticChallengeEvaluator:
             "legacy-v1",
             "span-evidence-v2",
             "contract-aware-v3",
+            "contract-aware-v4",
         }:
             raise ValueError("local review protocol is unsupported")
         DualLocalSemanticReviewer(

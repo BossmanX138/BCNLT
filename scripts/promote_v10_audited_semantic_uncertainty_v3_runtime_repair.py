@@ -29,12 +29,16 @@ DEFAULT_OUTPUT = (
     / "calibration"
     / "bcnlt-v10-audited-semantic-uncertainty-promotion-v3-runtime-repair"
 )
+V3_MANIFEST_SHA256 = "35adbb81f349aece7b3b8f6ae7198408bcdea70d25f79fde279149e8e59896c8"
 
 
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--dataset", type=Path, default=DEFAULT_DATASET)
     parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
+    parser.add_argument(
+        "--expected-dataset-manifest-sha256", default=V3_MANIFEST_SHA256
+    )
     parser.add_argument("--print-policy", action="store_true")
     arguments = parser.parse_args()
     policy = frozen_policy()
@@ -45,6 +49,7 @@ def main() -> int:
         arguments.dataset,
         arguments.output,
         policy=policy,
+        expected_dataset_manifest_sha256=arguments.expected_dataset_manifest_sha256,
     )
     print(
         json.dumps(

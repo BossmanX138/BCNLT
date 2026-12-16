@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pantheon architecture model</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#101622;color:#e8edf5;font:16px/1.5 system-ui,sans-serif}main{max-width:1040px;margin:auto;padding:28px}h1,h2{line-height:1.2}h1{margin:0;font-size:2.4rem}h2{font-size:1.2rem;color:#93c5fd}p{color:#b9c6d8}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:16px}.card{background:#192233;border:1px solid #344258;border-radius:14px;padding:18px;margin:12px 0}.metric{font-size:1.75rem;font-weight:700;color:#a5f3fc;font-variant-numeric:tabular-nums}.label{color:#b9c6d8;font-size:.9rem}label{display:flex;justify-content:space-between;gap:12px;margin-top:12px}input[type=range]{width:100%;accent-color:#60a5fa}button{background:#26364d;border:1px solid #59708e;color:inherit;padding:8px 14px;border-radius:8px;cursor:pointer}code{color:#bfdbfe;overflow-wrap:anywhere}table{width:100%;border-collapse:collapse}td,th{text-align:left;padding:7px;border-bottom:1px solid #344258}td:last-child{text-align:right;font-variant-numeric:tabular-nums}.bar{height:12px;background:#60a5fa;border-radius:6px;margin-top:8px}.muted{font-size:.88rem;color:#a9b8cc}footer{margin-top:20px}
+</style>
+</head>
+<body><main>
+<h1>Pantheon architecture model</h1>
+<p>Explore the native 540M configuration. Width is derived from heads × dimensions per head.</p>
+<div class="grid">
+<section class="card"><h2>Architecture inputs</h2><div id="inputs"></div><button id="reset" type="button">Reset to Pantheon</button></section>
+<section class="card"><h2>Derived dimensions</h2><div class="label">Hidden width W = H × D</div><div class="metric" id="width"></div>
+<div class="label">Trilinear channel count T = L × H × D</div><div class="metric" id="channels"></div>
+<div class="label">Trilinear feed-forward weights Pᶠ = 3 × L × W × F</div><div class="metric" id="ffweights"></div>
+<div class="label">Dense attention score cells A = L × H × S²</div><div class="metric" id="scores"></div>
+<div class="label">Dense attention matrix work ≈ 4 × L × W × S² FLOPs</div><div class="metric" id="flops"></div>
+<p class="muted">These are theoretical dense attention counts. Causal kernels can skip work and need not store all score cells.</p></section>
+</div>
+<section class="card"><h2>Parameter model</h2><div class="metric" id="total"></div><div class="label" id="ratio"></div><div class="bar" id="bar"></div>
+<table><thead><tr><th>Component</th><th>Parameters</th></tr></thead><tbody id="breakdown"></tbody></table>
+<p><code>P = VW + L(4W² + 3WF + 2W) + W + 6(2WM + W) + 6W + 6</code></p>
+<p class="muted">V = vocabulary, F = feed-forward width, M = module width. The six modules and router share weights across rounds. Heads split W; at fixed W, changing head count alone does not change this parameter count.</p></section>
+<footer class="muted">This models the current EngineeringModel configuration. It does not predict model quality or measured training speed.</footer>
+</main>
+<script>
+const fields=[
+ ['L','Layers',1,96,1,24],['H','Attention heads',1,64,1,20],
+ ['D','Dimensions per head',16,128,2,64],['S','Context tokens',128,8192,128,2048],
+ ['F','Feed-forward width',256,16384,256,3072],['M','Module width',128,8192,128,1024],
+ ['V','Vocabulary size',1024,131072,1024,65536]];
+const root=document.getElementById('inputs');
+const fmt=n=>Math.round(n).toLocaleString('en-US');
+for(const [key,name,min,max,step,initial] of fields){
+ const label=document.createElement('label');label.htmlFor=key;
+ const title=document.createElement('span');title.textContent=`${name} (${key})`;
+ const value=document.createElement('strong');value.id=key+'Value';label.append(title,value);
+ const input=document.createElement('input');Object.assign(input,{type:'range',id:key,min,max,step,value:initial});
+ input.addEventListener('input',render);root.append(label,input);
+}
+const base=540094726;
+function render(){
+ const x={};for(const [key] of fields){x[key]=Number(document.getElementById(key).value);document.getElementById(key+'Value').textContent=fmt(x[key]);}
+ const {L,H,D,S,F,M,V}=x,W=H*D;
+ const parts=[['Token embedding / tied output',V*W],['Attention projections',L*4*W*W],['Feed-forward projections',L*3*W*F],['Layer norms',L*2*W+W],['Six processing modules',6*(2*W*M+W)],['Router',6*W+6]];
+ const total=parts.reduce((sum,p)=>sum+p[1],0);
+ for(const [id,n] of Object.entries({width:W,channels:L*H*D,ffweights:3*L*W*F,scores:L*H*S*S,flops:4*L*W*S*S,total}))document.getElementById(id).textContent=fmt(n);
+ document.getElementById('ratio').textContent=`${(total/base).toFixed(2)}× the original Pantheon parameter count`;
+ document.getElementById('bar').style.width=`${Math.min(100,total/base*50)}%`;
+ const body=document.getElementById('breakdown');body.replaceChildren();
+ for(const [name,count] of parts){const row=document.createElement('tr');const a=document.createElement('td'),b=document.createElement('td');a.textContent=name;b.textContent=fmt(count);row.append(a,b);body.append(row);}
+}
+document.getElementById('reset').addEventListener('click',()=>{for(const [key,,,,,initial] of fields)document.getElementById(key).value=initial;render();});render();
+</script>
+</body>
+</html>
