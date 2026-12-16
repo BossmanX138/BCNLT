@@ -247,7 +247,11 @@ class ResumableTaskDataset:
             query = (
                 "SELECT example_id, document_id, language, family, record_index, split, "
                 "input_ids_zlib, token_count, loss_start_index, "
-                "semantic_spec_sha256, parser_runtime_identity_sha256, source_sha256 FROM tasks"
+                "semantic_spec_sha256, parser_runtime_identity_sha256, source_sha256 "
+                # The cell index cannot satisfy this global key order. Force the
+                # primary-key index so SQLite streams rows instead of materializing
+                # a corpus-sized temporary sort for the split filter.
+                "FROM tasks INDEXED BY sqlite_autoindex_tasks_1"
             )
             conditions: list[str] = []
             parameters: list[str] = []
