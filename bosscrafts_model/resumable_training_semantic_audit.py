@@ -561,14 +561,15 @@ class ResumableTrainingSemanticAudit:
             if codes:
                 failed_ids.add(review_id)
                 findings.append((index, review_id, "deterministic", codes, evidence))
-            queries.append(
-                {
+            query = {
                     "query_id": review_id,
                     "span": record.get("span"),
                     "ast_relation": record.get("ast_relation"),
                     "scope": record.get("scope"),
-                }
-            )
+            }
+            if record.get("event") in ("SCOPE_ENTER", "SCOPE_EXIT"):
+                query["surface"] = record.get("surface")
+            queries.append(query)
         raw_lines: list[str] = []
         if queries:
             try:
@@ -620,6 +621,8 @@ class ResumableTrainingSemanticAudit:
                         witness_codes.append("ast_relation_span_mismatch")
                     if witness.get("scope_match") is False:
                         witness_codes.append("raw_scope_mismatch")
+                    if "surface" in queries[index] and witness.get("scope_surface_match") is not True:
+                        witness_codes.append("raw_scope_surface_mismatch")
                     if witness_codes:
                         review_id = str(witness["query_id"])
                         failed_ids.add(review_id)
@@ -690,9 +693,13 @@ class ResumableTrainingSemanticAudit:
         lines = source.split("\n")
         if start_line < 1 or end_line < start_line or end_line > len(lines):
             raise ValueError("canonical semantic record span is outside source")
+        boundary = record.get("event") in ("SCOPE_ENTER", "SCOPE_EXIT")
+        first = max(1, start_line - 12) if boundary else start_line
+        last = min(len(lines), end_line + 12) if boundary else end_line
         rendered = [f"source: {relative_path}"]
-        for line_number in range(start_line, end_line + 1):
-            rendered.append(f">{line_number:06d}| {lines[line_number - 1]}")
+        for line_number in range(first, last + 1):
+            marker = ">" if start_line <= line_number <= end_line else " "
+            rendered.append(f"{marker}{line_number:06d}| {lines[line_number - 1]}")
         return "\n".join(rendered)
 
     def status(

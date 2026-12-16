@@ -1,13 +1,13 @@
 """Content-addressed raw-AST relation and lexical-scope audit evidence."""
 from __future__ import annotations
 
-from collections import defaultdict
-from dataclasses import dataclass
 import hashlib
 import json
 import os
-from pathlib import Path
 import tempfile
+from collections import defaultdict
+from dataclasses import dataclass
+from pathlib import Path
 from typing import TypeGuard, cast
 
 from .bcnlt_source_pipeline import PARSER_RUNTIME_IDENTITY_SHA256
@@ -15,7 +15,6 @@ from .current_task_packing import CurrentCorpusTaskPacker
 from .raw_ast_witness import RawAstWitnessClient
 from .source_semantic_replay import SourceSemanticReplayAuditor
 from .tokenizer import NativeTokenizerBinding
-
 
 _ITEM_SCHEMA = "bosscrafts-raw-ast-semantic-witness-item-v1"
 _MANIFEST_SCHEMA = "bosscrafts-raw-ast-semantic-audit-manifest-v1"
@@ -176,14 +175,15 @@ class RawAstSemanticAuditReport:
                 or type(span) is not list
             ):
                 raise ValueError("raw AST audit record claims are invalid")
-            grouped[document_id].append(
-                {
+            query = {
                     "query_id": row["review_id"],
                     "span": span,
                     "ast_relation": relation,
                     "scope": scope,
-                }
-            )
+            }
+            if record.get("event") in ("SCOPE_ENTER", "SCOPE_EXIT"):
+                query["surface"] = record.get("surface")
+            grouped[document_id].append(query)
 
         client = RawAstWitnessClient()
         observed: dict[str, dict[str, object]] = {}
@@ -236,6 +236,8 @@ class RawAstSemanticAuditReport:
                 codes.append("ast_relation_span_mismatch")
             if witness["scope_match"] is False:
                 codes.append("raw_scope_mismatch")
+            if review["canonical_record"].get("event") in ("SCOPE_ENTER", "SCOPE_EXIT") and witness.get("scope_surface_match") is not True:
+                codes.append("raw_scope_surface_mismatch")
             if codes:
                 failed += 1
                 counts_by_language[language] = counts_by_language.get(language, 0) + 1
@@ -251,6 +253,7 @@ class RawAstSemanticAuditReport:
                     "ast_relation": witness["ast_relation"],
                     "claimed_scope": witness["claimed_scope"],
                     "derived_scope": witness["derived_scope"],
+                    "scope_surface_match": witness.get("scope_surface_match"),
                     "exact_named_node_types": witness["exact_named_node_types"],
                     "boundary_start_named_node_types": witness[
                         "boundary_start_named_node_types"

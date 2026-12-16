@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import sys
+import unicodedata
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Protocol, cast
@@ -70,6 +71,10 @@ def _reject_duplicate_keys(pairs: list[tuple[str, object]]) -> dict[str, object]
     return result
 
 
+def _semantic_text(value: str) -> str:
+    return unicodedata.normalize("NFC", value.replace("\r\n", "\n").replace("\r", "\n"))
+
+
 def _load_request(raw: bytes | None = None) -> dict[str, object]:
     if raw is None:
         raw = sys.stdin.buffer.read(MAX_REQUEST_BYTES + 1)
@@ -107,6 +112,7 @@ def _load_request(raw: bytes | None = None) -> dict[str, object]:
         if type(query) is not dict or set(query) not in (
             {"query_id", "span", "ast_relation"},
             {"query_id", "span", "ast_relation", "scope"},
+            {"query_id", "span", "ast_relation", "scope", "surface"},
         ):
             raise ValueError("query keys mismatch")
         query_id = query["query_id"]
@@ -128,6 +134,10 @@ def _load_request(raw: bytes | None = None) -> dict[str, object]:
                 "scope" in query
                 and (type(query["scope"]) is not str or not query["scope"])
             )
+            or ("surface" in query and (
+                type(query["surface"]) is not str or not query["surface"]
+                or not relation.endswith(".scope")
+            ))
         ):
             raise ValueError("query is invalid")
         seen.add(query_id)
@@ -378,7 +388,15 @@ def _run(payload: dict[str, object]) -> dict[str, object]:
             .lstrip()
             .startswith("var ")
         )
-        for node in ancestry:
+        # A JavaScript var belongs to the nearest function or module. Blocks
+        # outside that function remain part of its lexical ancestry.
+        function_index = max(
+            (index for index, node in enumerate(ancestry)
+             if (rule := scope_rules_by_type.get(str(node.type))) is not None
+             and rule.scope_kind == "function"),
+            default=-1,
+        ) if javascript_var_hoist else -1
+        for index, node in enumerate(ancestry):
             rule = scope_rules_by_type.get(str(node.type))
             if rule is None:
                 continue
@@ -391,7 +409,7 @@ def _run(payload: dict[str, object]) -> dict[str, object]:
                 in {"function_declaration", "method_declaration", "func_literal"}
             ):
                 continue
-            if javascript_var_hoist and rule.scope_kind == "block":
+            if javascript_var_hoist and index > function_index and rule.scope_kind == "block":
                 continue
             if node_key(node) == owner_key:
                 if relation_kind == "scope":
@@ -413,7 +431,7 @@ def _run(payload: dict[str, object]) -> dict[str, object]:
                 else str(node.type)
             )
             components.append(name)
-        return ".".join(components)
+        return _semantic_text(".".join(components))
 
     def declared_role_fallback(node: _Node, relation: str) -> bool:
         requirements = declared_role_fallbacks.get(relation)
@@ -482,6 +500,20 @@ def _run(payload: dict[str, object]) -> dict[str, object]:
             {derived_scope(owner, relation, span) for owner in matching_owners}
         )
         unique_scope = derived_scopes[0] if len(derived_scopes) == 1 else None
+        surface_match = None
+        if "surface" in query:
+            def scope_surface(owner: _Node) -> str:
+                rule = scope_rules_by_type.get(str(owner.type))
+                name = resolve_field(owner, rule.name_field) if rule and rule.name_field else None
+                return (
+                    source_bytes[name.start_byte : name.end_byte].decode("utf-8", errors="replace")
+                    if name is not None else str(owner.type)
+                )
+            surface_match = any(
+                _semantic_text(scope_surface(owner)) == query["surface"]
+                and (claimed_scope is None or derived_scope(owner, relation, span) == claimed_scope)
+                for owner in matching_owners
+            )
         witnesses.append(
             {
                 "query_id": query["query_id"],
@@ -498,6 +530,7 @@ def _run(payload: dict[str, object]) -> dict[str, object]:
                     if isinstance(claimed_scope, str)
                     else None
                 ),
+                **({"scope_surface_match": surface_match} if "surface" in query else {}),
             }
         )
     return {
