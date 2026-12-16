@@ -125,6 +125,9 @@ def _review_server(decisions: dict[str, dict[str, object]], *, response_models=N
             model = request["model"]
             state["calls"].append(model)
             state.setdefault("requests", []).append(request)
+            state.setdefault("authorization_headers", []).append(
+                self.headers.get("Authorization")
+            )
             configured = decisions[model]
             if isinstance(configured, list):
                 configured = configured[
@@ -316,6 +319,28 @@ def test_dual_review_is_resumable_and_never_auto_promotes():
             "boolean",
             "null",
         ]
+
+
+def test_optional_local_api_key_is_sent_only_as_authorization_header(monkeypatch):
+    feature = _feature()
+    fixture_key = "local-review-fixture-key"
+    monkeypatch.setenv("BCNLT_LOCAL_REVIEW_API_KEY", fixture_key)
+    with tempfile.TemporaryDirectory() as queue_dir, tempfile.TemporaryDirectory() as output_dir:
+        _queue(Path(queue_dir))
+        with _review_server(
+            {"model-a": _decision("keep"), "model-b": _decision("keep")}
+        ) as (base_url, state):
+            feature.DualLocalSemanticReviewer(
+                queue_dir, output_dir, _reviewers(feature, base_url)
+            ).run()
+
+        assert state["authorization_headers"] == [
+            f"Bearer {fixture_key}",
+            f"Bearer {fixture_key}",
+        ]
+        for path in Path(output_dir).rglob("*"):
+            if path.is_file():
+                assert fixture_key.encode() not in path.read_bytes()
 
 
 def test_disagreement_is_written_to_manual_queue():

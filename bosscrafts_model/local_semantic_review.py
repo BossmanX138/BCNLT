@@ -628,10 +628,16 @@ class DualLocalSemanticReviewer:
             prior_failure["failure_sha256"] if prior_failure is not None else None
         )
         request_bytes = f"{_canonical(payload)}\n".encode()
+        headers = {"Content-Type": "application/json", "Accept": "application/json"}
+        api_key = os.environ.get("BCNLT_LOCAL_REVIEW_API_KEY")
+        if api_key:
+            if any(character.isspace() for character in api_key):
+                raise ValueError("local reviewer API key contains invalid whitespace")
+            headers["Authorization"] = f"Bearer {api_key}"
         request = urlrequest.Request(
             f"{reviewer.base_url}/v1/chat/completions",
             data=request_bytes,
-            headers={"Content-Type": "application/json", "Accept": "application/json"},
+            headers=headers,
             method="POST",
         )
         try:
