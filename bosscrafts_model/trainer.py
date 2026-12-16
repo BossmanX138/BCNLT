@@ -130,9 +130,18 @@ def run_training_steps(
         if not math.isfinite(weight) or weight <= 0:
             raise ValueError("training sampling_weight is invalid")
         ids = torch.tensor([input_ids], dtype=torch.long, device=device)
-        boundaries = torch.tensor([loss_start], dtype=torch.long, device=device)
-        logits, _ = model(ids)
-        loss = masked_next_token_loss(logits, ids, boundaries)
+        target_projection = getattr(model, "forward_target_logits", None)
+        if callable(target_projection):
+            target_logits = target_projection(ids, loss_start)
+            target_ids = ids[:, loss_start:]
+            loss = nn.functional.cross_entropy(
+                target_logits.reshape(-1, target_logits.shape[-1]),
+                target_ids.reshape(-1),
+            )
+        else:
+            boundaries = torch.tensor([loss_start], dtype=torch.long, device=device)
+            logits, _ = model(ids)
+            loss = masked_next_token_loss(logits, ids, boundaries)
         weighted_loss = loss * weight
         if not bool(torch.isfinite(weighted_loss)):
             raise RuntimeError("training produced a non-finite loss")

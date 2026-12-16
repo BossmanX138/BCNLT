@@ -27,6 +27,44 @@ from bosscrafts_model.tokenizer import NativeTokenizerBinding
 
 
 class TrainerTests(unittest.TestCase):
+    def test_training_uses_target_only_projection_when_available(self):
+        module = importlib.import_module("bosscrafts_model.trainer")
+
+        class TargetOnlyModel(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.logit_bias = torch.nn.Parameter(torch.zeros(4))
+                self.target_projection_calls = 0
+
+            def forward(self, ids):
+                raise AssertionError("full-sequence logits should not be materialized")
+
+            def forward_target_logits(self, ids, loss_start_index):
+                self.target_projection_calls += 1
+                target_count = ids.shape[1] - loss_start_index
+                return self.logit_bias.view(1, 1, 4).expand(1, target_count, 4)
+
+        model = TargetOnlyModel()
+        optimizer = torch.optim.SGD(model.parameters(), lr=0.01)
+        result = module.run_training_steps(
+            model,
+            optimizer,
+            [
+                {
+                    "example_id": "a" * 64,
+                    "input_ids": [0, 1, 2, 3],
+                    "loss_start_index": 2,
+                    "sampling_weight": 1.0,
+                }
+            ],
+            device=torch.device("cpu"),
+            max_steps=1,
+        )
+
+        self.assertEqual(model.target_projection_calls, 1)
+        self.assertTrue(math.isfinite(result.mean_loss))
+        self.assertTrue(result.gradients_finite)
+
     def test_unspecified_cuda_index_matches_the_active_cuda_device(self):
         module = importlib.import_module("bosscrafts_model.trainer")
         self.assertTrue(
