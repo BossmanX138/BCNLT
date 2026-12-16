@@ -2,16 +2,15 @@
 from __future__ import annotations
 
 import argparse
-from collections import defaultdict
 import hashlib
 import json
 import os
-from pathlib import Path
 import sys
 import time
+from collections import defaultdict
+from pathlib import Path
 
 import torch
-
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
@@ -35,6 +34,11 @@ from bosscrafts_model.inference_protocol import (
     task_end_token_id,
 )
 from bosscrafts_model.model import EngineeringModel
+from bosscrafts_model.pantheon_stages import (
+    ARCHITECTURE,
+    ThreeStagePantheon,
+    pantheon_fingerprint,
+)
 from bosscrafts_model.resumable_task_packing import (
     ResumableTaskDataset,
     _canonical_json,
@@ -43,7 +47,6 @@ from bosscrafts_model.resumable_task_packing import (
 )
 from bosscrafts_model.tokenizer import NativeTokenizerBinding, bound_native_65k_config
 from bosscrafts_model.training_checkpoint import load_model_checkpoint_for_inference
-
 
 SCHEMA = "bosscrafts-strict-generation-gate-v1"
 DEFAULT_DATABASE = (
@@ -155,6 +158,8 @@ def main() -> int:
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cuda")
     parser.add_argument("--dtype", choices=("float32", "bfloat16"), default="bfloat16")
+    parser.add_argument("--architecture", choices=("engineering", ARCHITECTURE), default="engineering")
+    parser.add_argument("--stage-devices", help="Three CPU or CUDA devices for staged Pantheon")
     parser.add_argument("--split", choices=("validation", "test"), default="test")
     parser.add_argument(
         "--families",
@@ -173,6 +178,20 @@ def main() -> int:
         ),
     )
     arguments = parser.parse_args()
+    placement = None
+    if arguments.stage_devices:
+        if arguments.architecture != ARCHITECTURE:
+            parser.error("--stage-devices requires staged Pantheon")
+        try:
+            placement = tuple(torch.device(item.strip()) for item in arguments.stage_devices.split(","))
+        except (RuntimeError, ValueError) as error:
+            parser.error(f"invalid stage device: {error}")
+        if len(placement) != 3 or placement[0].type != arguments.device:
+            parser.error("three devices are required and the first must match --device")
+        if any(item.type not in ("cpu", "cuda") for item in placement):
+            parser.error("stage devices must be CPU or CUDA")
+        if any(item.type == "cuda" for item in placement) and not torch.cuda.is_available():
+            parser.error("CUDA stage requested but unavailable")
     if not 1 <= arguments.limit_per_family <= 128:
         parser.error("limit-per-family must be between 1 and 128")
     if not 1 <= arguments.max_new_tokens <= 256:
@@ -224,7 +243,10 @@ def main() -> int:
         "schema_version": SCHEMA,
         "binding_sha256": binding.binding_sha256,
         "tokenizer_sha256": binding.tokenizer_sha256,
-        "model_fingerprint": config.fingerprint(),
+        "model_fingerprint": (
+            pantheon_fingerprint(config) if arguments.architecture == ARCHITECTURE
+            else config.fingerprint()
+        ),
         "checkpoint_sha256": _sha256_file(checkpoint),
         "checkpoint_task_database_identity_sha256": (
             checkpoint_audit.database_identity_sha256
@@ -246,6 +268,10 @@ def main() -> int:
         ),
         "selected_example_ids": [str(row["example_id"]) for row in cases],
     }
+    if arguments.architecture == ARCHITECTURE:
+        run_spec["architecture"] = ARCHITECTURE
+        if placement:
+            run_spec["stage_devices"] = [str(item) for item in placement]
     run_identity = hashlib.sha256(
         _canonical_json(run_spec).encode("utf-8")
     ).hexdigest()
@@ -265,7 +291,15 @@ def main() -> int:
 
     device = torch.device(arguments.device)
     dtype = torch.float32 if arguments.dtype == "float32" else torch.bfloat16
-    model = EngineeringModel(config).to(device=device, dtype=dtype).eval()
+    if arguments.architecture == ARCHITECTURE:
+        devices = placement or (device, device, device)
+        model = ThreeStagePantheon.initialize_on_devices(
+            config, (devices[0], devices[1], devices[2]), dtype
+        ).eval()
+        fingerprint = model.fingerprint()
+    else:
+        model = EngineeringModel(config).to(device=device, dtype=dtype).eval()
+        fingerprint = config.fingerprint()
     state = load_model_checkpoint_for_inference(
         checkpoint,
         model,
@@ -273,7 +307,7 @@ def main() -> int:
             checkpoint_audit.database_identity_sha256
         ),
         expected_binding_sha256=binding.binding_sha256,
-        expected_model_fingerprint=config.fingerprint(),
+        expected_model_fingerprint=fingerprint,
     )
     checkpoint_training_complete = (
         state.epoch_index >= state.target_epochs

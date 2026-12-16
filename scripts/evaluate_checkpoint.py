@@ -2,15 +2,14 @@
 from __future__ import annotations
 
 import argparse
-from dataclasses import asdict
 import hashlib
 import json
-from pathlib import Path
 import sys
+from dataclasses import asdict
+from pathlib import Path
 from types import SimpleNamespace
 
 import torch
-
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
@@ -30,13 +29,13 @@ if tokenizers.__version__ != "0.23.2":
 from bosscrafts_model.config import ModelConfig
 from bosscrafts_model.evaluation import evaluate_model
 from bosscrafts_model.model import EngineeringModel
+from bosscrafts_model.pantheon_stages import ARCHITECTURE, ThreeStagePantheon
 from bosscrafts_model.resumable_task_packing import (
     ResumableTaskDataset,
     audit_task_database,
 )
 from bosscrafts_model.tokenizer import NativeTokenizerBinding, bound_native_65k_config
 from bosscrafts_model.training_checkpoint import load_model_checkpoint_for_inference
-
 
 DEFAULT_DATABASE = (
     PROJECT_ROOT
@@ -71,10 +70,26 @@ def main() -> int:
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
     parser.add_argument("--dtype", choices=("float32", "bfloat16"), default="float32")
     parser.add_argument("--full-model", action="store_true")
+    parser.add_argument("--architecture", choices=("engineering", ARCHITECTURE), default="engineering")
+    parser.add_argument("--stage-devices", help="Three CPU or CUDA devices for staged Pantheon")
     parser.add_argument("--split", choices=("train", "validation", "test"), default="validation")
     parser.add_argument("--max-examples", type=int, default=100)
     parser.add_argument("--output", type=Path)
     arguments = parser.parse_args()
+    placement = None
+    if arguments.stage_devices:
+        if arguments.architecture != ARCHITECTURE:
+            parser.error("--stage-devices requires staged Pantheon")
+        try:
+            placement = tuple(torch.device(item.strip()) for item in arguments.stage_devices.split(","))
+        except (RuntimeError, ValueError) as error:
+            parser.error(f"invalid stage device: {error}")
+        if len(placement) != 3 or placement[0].type != arguments.device:
+            parser.error("three devices are required and the first must match --device")
+        if any(item.type not in ("cpu", "cuda") for item in placement):
+            parser.error("stage devices must be CPU or CUDA")
+        if any(item.type == "cuda" for item in placement) and not torch.cuda.is_available():
+            parser.error("CUDA stage requested but unavailable")
     if not 1 <= arguments.max_examples <= 10_000:
         parser.error("max-examples must be between 1 and 10000")
     if arguments.device == "cuda" and not torch.cuda.is_available():
@@ -101,7 +116,15 @@ def main() -> int:
         )
     device = torch.device(arguments.device)
     dtype = torch.float32 if arguments.dtype == "float32" else torch.bfloat16
-    model = EngineeringModel(config).to(device=device, dtype=dtype)
+    if arguments.architecture == ARCHITECTURE:
+        devices = placement or (device, device, device)
+        model = ThreeStagePantheon.initialize_on_devices(
+            config, (devices[0], devices[1], devices[2]), dtype
+        )
+        fingerprint = model.fingerprint()
+    else:
+        model = EngineeringModel(config).to(device=device, dtype=dtype)
+        fingerprint = config.fingerprint()
     baseline_evaluation_sha256 = None
     if arguments.baseline_evaluation is None:
         baseline = evaluate_model(
@@ -136,7 +159,7 @@ def main() -> int:
             or baseline_payload.get("split_example_count") != split_example_count
             or baseline_payload.get("task_database_identity_sha256")
             != task_audit.database_identity_sha256
-            or baseline_payload.get("model_fingerprint") != config.fingerprint()
+            or baseline_payload.get("model_fingerprint") != fingerprint
             or any(field not in baseline_payload for field in required_fields)
         ):
             raise ValueError("baseline evaluation does not match the frozen evaluation split")
@@ -154,7 +177,7 @@ def main() -> int:
             checkpoint_task_audit.database_identity_sha256
         ),
         expected_binding_sha256=binding.binding_sha256,
-        expected_model_fingerprint=config.fingerprint(),
+        expected_model_fingerprint=fingerprint,
     )
     result = evaluate_model(
         model,
@@ -211,7 +234,8 @@ def main() -> int:
         "device": device.type,
         "dtype": str(dtype).removeprefix("torch."),
         "full_model": arguments.full_model,
-        "model_fingerprint": config.fingerprint(),
+        "model_fingerprint": fingerprint,
+        "architecture": arguments.architecture,
         "family_regressions": family_regressions,
         "cell_regressions": cell_regressions,
         "language_regressions": language_regressions,

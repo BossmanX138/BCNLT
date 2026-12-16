@@ -2,13 +2,12 @@
 from __future__ import annotations
 
 import argparse
-from dataclasses import asdict
 import json
-from pathlib import Path
 import sys
+from dataclasses import asdict
+from pathlib import Path
 
 import torch
-
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
@@ -23,9 +22,9 @@ sys.path.insert(0, str(PINNED_TOKENIZERS_SITE))
 from bosscrafts_model.config import ModelConfig
 from bosscrafts_model.inference_bundle import export_inference_bundle
 from bosscrafts_model.model import EngineeringModel
+from bosscrafts_model.pantheon_stages import ARCHITECTURE, ThreeStagePantheon
 from bosscrafts_model.resumable_task_packing import audit_task_database
 from bosscrafts_model.tokenizer import NativeTokenizerBinding, bound_native_65k_config
-
 
 DEFAULT_DATABASE = (
     PROJECT_ROOT
@@ -49,6 +48,7 @@ def main() -> int:
     parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
     parser.add_argument("--dtype", choices=("float32", "bfloat16"), default="bfloat16")
     parser.add_argument("--full-model", action="store_true")
+    parser.add_argument("--architecture", choices=("engineering", ARCHITECTURE), default="engineering")
     arguments = parser.parse_args()
 
     binding = NativeTokenizerBinding.load()
@@ -62,14 +62,21 @@ def main() -> int:
         )
     )
     dtype = torch.float32 if arguments.dtype == "float32" else torch.bfloat16
-    model = EngineeringModel(config).to(device="cpu", dtype=dtype)
+    if arguments.architecture == ARCHITECTURE:
+        model = ThreeStagePantheon.initialize_on_devices(
+            config, (torch.device("cpu"),) * 3, dtype
+        )
+        fingerprint = model.fingerprint()
+    else:
+        model = EngineeringModel(config).to(device="cpu", dtype=dtype)
+        fingerprint = config.fingerprint()
     status = export_inference_bundle(
         arguments.checkpoint,
         arguments.output,
         model,
         binding=binding,
         expected_task_database_identity_sha256=audit.database_identity_sha256,
-        expected_model_fingerprint=config.fingerprint(),
+        expected_model_fingerprint=fingerprint,
     )
     payload = asdict(status)
     payload["bundle_path"] = str(status.bundle_path)

@@ -52,3 +52,25 @@ The first command checks evidence. `--verify` also hashes and audits the databas
 
 The configured step horizon controls the learning rate schedule. Reaching a partial epoch produces a bounded training result. The existing bundle exporter requires completed epochs and independent acceptance. The resource preflight does not measure AdamW state or establish model quality.
 
+## Three stage CPU offload
+
+For `pantheon-three-stage-v1`, the plan may include `stage_devices` as
+`["cuda", "cpu", "cpu"]`. The preflight must use the identical placement.
+The first stage and shared embedding reside on CUDA device zero. The remaining
+stages run on CPU. The guard budgets GPU and host memory for the measured
+preflight and estimated BF16 AdamW states. Host memory also needs a 1 GiB
+reserve. This placement can be slow.
+
+Checkpoint resumes read the previous checkpoint through a private memory map
+and write a separate checkpoint. Keep enough disk space for retained chunks.
+
+### CPU AdamW with GPU-resident stages
+
+For staged Pantheon, the optional plan field `"offloaded_adamw": true` selects
+CPU gradient accumulation and CPU AdamW moments. Do not combine it with
+`stage_devices`. Produce a matching maximum-length resource receipt with
+`scripts/preflight_native_model_resources.py --architecture pantheon-three-stage-v1 --offloaded-adamw --optimizer-step-probe --sequence-length 2048 --target-tokens 2047 --memory-fraction 0.75`.
+Specify a new `--output` path. The synthetic update is discarded. The guard
+requires the measured optimizer step, adequate physical memory, Windows commit
+headroom, and CUDA reserve. Calibration promotion and the other training
+evidence remain required.

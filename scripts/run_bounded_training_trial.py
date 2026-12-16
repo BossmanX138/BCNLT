@@ -20,6 +20,7 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from bosscrafts_model.config import ModelConfig  # noqa: E402
 from bosscrafts_model.model import EngineeringModel  # noqa: E402
+from bosscrafts_model.offloaded_adamw import OffloadedAdamW  # noqa: E402
 from bosscrafts_model.pantheon_stages import (  # noqa: E402
     ARCHITECTURE,
     ThreeStagePantheon,
@@ -100,6 +101,7 @@ def build_training_plan(
     initialization: dict[str, object],
     adamw_no_foreach: bool,
     architecture: str = "engineering",
+    offloaded_adamw: bool = False,
 ) -> dict[str, object]:
     warmup_steps = min(
         planned_optimizer_steps - 1,
@@ -134,6 +136,8 @@ def build_training_plan(
     }
     if architecture != "engineering":
         plan["architecture"] = architecture
+    if offloaded_adamw:
+        plan["offloaded_adamw"] = True
     return plan
 
 
@@ -154,6 +158,7 @@ def main(
     parser.add_argument("--stage-devices", help="Three comma separated devices for staged Pantheon")
     parser.add_argument("--gradient-checkpointing", action="store_true")
     parser.add_argument("--adamw-no-foreach", action="store_true")
+    parser.add_argument("--offloaded-adamw", action="store_true")
     parser.add_argument("--require-finite-checkpoint", action="store_true")
     parser.add_argument("--require-bf16-adamw-state", action="store_true")
     parser.add_argument("--require-parameter-update", action="store_true")
@@ -165,13 +170,23 @@ def main(
     parser.add_argument("--planned-optimizer-steps", type=int)
     parser.add_argument("--epochs", type=int, default=1)
     parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--resume-from", type=Path, help="Read a checkpoint without replacing it")
     parser.add_argument("--initial-model-checkpoint", type=Path)
     parser.add_argument("--initial-checkpoint-database", type=Path)
     parser.add_argument("--initialization-checkpoint-sha256")
     parser.add_argument("--initialization-database-identity-sha256")
     arguments = parser.parse_args(argv)
+    if arguments.resume_from is not None and (
+        not arguments.resume or not arguments.resume_from.is_file()
+        or arguments.resume_from.resolve() == arguments.checkpoint.resolve()
+    ):
+        parser.error("--resume-from requires --resume and a distinct existing checkpoint")
     if arguments.stage_devices and arguments.architecture != ARCHITECTURE:
         parser.error("--stage-devices requires the staged Pantheon architecture")
+    if arguments.offloaded_adamw and (
+        arguments.architecture != ARCHITECTURE or arguments.device != "cuda" or arguments.stage_devices
+    ):
+        parser.error("offloaded AdamW requires GPU-resident staged Pantheon")
     stage_devices = None
     if arguments.stage_devices:
         try:
@@ -243,7 +258,7 @@ def main(
         parser.error("initial checkpoint and destination checkpoint must differ")
 
     torch.manual_seed(7)
-    torch.set_num_threads(2)
+    torch.set_num_threads(4 if stage_devices and "cpu" in stage_devices else 2)
     device = torch.device(arguments.device)
     dtype = torch.float32 if arguments.dtype == "float32" else torch.bfloat16
     cuda_devices = tuple(dict.fromkeys(
@@ -353,6 +368,7 @@ def main(
         initialization=initialization,
         adamw_no_foreach=arguments.adamw_no_foreach,
         architecture=arguments.architecture,
+        offloaded_adamw=arguments.offloaded_adamw,
     )
     if stage_devices is not None:
         training_plan["stage_devices"] = [str(item) for item in stage_devices]
@@ -379,15 +395,14 @@ def main(
             minimum_ratio=arguments.minimum_learning_rate_ratio,
         )
 
-    optimizer = torch.optim.AdamW(
-        model.parameters(),
-        lr=scheduled_learning_rate(0),
-        betas=(0.9, 0.999),
-        eps=1e-8,
-        weight_decay=0.01,
-        amsgrad=False,
-        foreach=False if arguments.adamw_no_foreach else None,
-    )
+    if arguments.offloaded_adamw:
+        optimizer = OffloadedAdamW(model.parameters(), lr=scheduled_learning_rate(0))
+    else:
+        optimizer = torch.optim.AdamW(
+            model.parameters(), lr=scheduled_learning_rate(0), betas=(0.9, 0.999),
+            eps=1e-8, weight_decay=0.01, amsgrad=False,
+            foreach=False if arguments.adamw_no_foreach else None,
+        )
 
     initial_steps = 0
     initial_examples = 0
@@ -396,7 +411,7 @@ def main(
     last_example_id: str | None = None
     if arguments.resume:
         state = load_training_checkpoint(
-            arguments.checkpoint,
+            arguments.resume_from or arguments.checkpoint,
             model,
             optimizer,
             expected_task_database_identity_sha256=task_audit.database_identity_sha256,

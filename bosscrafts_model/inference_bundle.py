@@ -1,18 +1,18 @@
 """Immutable inference-only BossCrafts model bundles."""
 from __future__ import annotations
 
-from dataclasses import dataclass
 import hashlib
 import json
-from pathlib import Path
 import shutil
+from dataclasses import dataclass
+from pathlib import Path
 
 import torch
 
 from .model import EngineeringModel
+from .pantheon_stages import ARCHITECTURE, ThreeStagePantheon
 from .tokenizer import NativeTokenizerBinding
 from .training_checkpoint import load_model_checkpoint_for_inference
-
 
 INFERENCE_BUNDLE_SCHEMA = "bosscrafts-inference-bundle-v1"
 MODEL_FILE = "model.pt"
@@ -69,17 +69,18 @@ class InferenceBundleState:
 def export_inference_bundle(
     checkpoint_path: str | Path,
     bundle_path: str | Path,
-    model: EngineeringModel,
+    model: EngineeringModel | ThreeStagePantheon,
     *,
     binding: NativeTokenizerBinding,
     expected_task_database_identity_sha256: str,
     expected_model_fingerprint: str,
 ) -> InferenceBundleStatus:
-    if type(model) is not EngineeringModel:
-        raise TypeError("model must be an EngineeringModel")
+    if type(model) not in (EngineeringModel, ThreeStagePantheon):
+        raise TypeError("unsupported model architecture")
     if type(binding) is not NativeTokenizerBinding:
         raise TypeError("binding must be a verified NativeTokenizerBinding")
-    if model.config.fingerprint() != expected_model_fingerprint:
+    fingerprint = model.fingerprint() if isinstance(model, ThreeStagePantheon) else model.config.fingerprint()
+    if fingerprint != expected_model_fingerprint:
         raise ValueError("model fingerprint mismatch")
     destination = Path(bundle_path).resolve()
     if destination.exists():
@@ -133,6 +134,8 @@ def export_inference_bundle(
             "source_checkpoint_sha256": checkpoint_sha256,
             "model_state_dict": model.state_dict(),
         }
+        if isinstance(model, ThreeStagePantheon):
+            model_payload["architecture"] = ARCHITECTURE
         model_file = temporary / MODEL_FILE
         torch.save(model_payload, model_file)
         model_file_sha256 = _sha256_file(model_file)
@@ -155,6 +158,8 @@ def export_inference_bundle(
             "tokenizer_sha256": binding.tokenizer_sha256,
             "training_plan_sha256": state.training_plan_sha256,
         }
+        if isinstance(model, ThreeStagePantheon):
+            manifest["architecture"] = ARCHITECTURE
         bundle_sha256 = hashlib.sha256(
             _canonical_json(manifest).encode("utf-8")
         ).hexdigest()
@@ -181,14 +186,16 @@ def export_inference_bundle(
 
 def load_inference_bundle(
     bundle_path: str | Path,
-    model: EngineeringModel,
+    model: EngineeringModel | ThreeStagePantheon,
     *,
     expected_task_database_identity_sha256: str | None,
     expected_binding_sha256: str,
     expected_model_fingerprint: str,
 ) -> InferenceBundleState:
-    if type(model) is not EngineeringModel:
-        raise TypeError("model must be an EngineeringModel")
+    if type(model) not in (EngineeringModel, ThreeStagePantheon):
+        raise TypeError("unsupported model architecture")
+    architecture = ARCHITECTURE if isinstance(model, ThreeStagePantheon) else "engineering"
+    fingerprint = model.fingerprint() if isinstance(model, ThreeStagePantheon) else model.config.fingerprint()
     root = Path(bundle_path).resolve()
     manifest_path = root / MANIFEST_FILE
     try:
@@ -213,7 +220,8 @@ def load_inference_bundle(
         )
         or manifest.get("binding_sha256") != expected_binding_sha256
         or manifest.get("model_fingerprint") != expected_model_fingerprint
-        or model.config.fingerprint() != expected_model_fingerprint
+        or fingerprint != expected_model_fingerprint
+        or manifest.get("architecture", "engineering") != architecture
     ):
         raise ValueError("inference bundle lineage mismatch")
     if (
@@ -255,9 +263,11 @@ def load_inference_bundle(
     ):
         raise ValueError("inference bundle tokenizer lineage mismatch")
 
-    payload = torch.load(model_file, map_location="cpu", weights_only=True)
+    payload = torch.load(model_file, map_location="cpu", weights_only=True, mmap=True)
     if type(payload) is not dict or payload.get("schema_version") != INFERENCE_BUNDLE_SCHEMA:
         raise ValueError("inference bundle model payload is invalid")
+    if payload.get("architecture", "engineering") != architecture:
+        raise ValueError("inference bundle architecture mismatch")
     scalar_keys = (
         "checkpoint_step",
         "epoch_index",

@@ -3,11 +3,10 @@ from __future__ import annotations
 
 import argparse
 import json
-from pathlib import Path
 import sys
+from pathlib import Path
 
 import torch
-
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
@@ -28,8 +27,8 @@ from bosscrafts_model.inference_protocol import (
     task_end_token_id,
 )
 from bosscrafts_model.model import EngineeringModel
+from bosscrafts_model.pantheon_stages import ARCHITECTURE, ThreeStagePantheon
 from bosscrafts_model.tokenizer import NativeTokenizerBinding, bound_native_65k_config
-
 
 DEFAULT_BUNDLE = (
     PROJECT_ROOT / "artifacts" / "models" / "BossCrafts-Engineering-0.5B-v1"
@@ -41,10 +40,26 @@ def main() -> int:
     parser.add_argument("--bundle", type=Path, default=DEFAULT_BUNDLE)
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cuda")
     parser.add_argument("--dtype", choices=("float32", "bfloat16"), default="bfloat16")
+    parser.add_argument("--architecture", choices=("engineering", ARCHITECTURE), default="engineering")
+    parser.add_argument("--stage-devices", help="Three CPU or CUDA devices for staged Pantheon")
     parser.add_argument("--prompt", required=True)
     parser.add_argument("--task", choices=INFERENCE_TASKS, default="code_to_semantic")
     parser.add_argument("--max-new-tokens", type=int, default=128)
     arguments = parser.parse_args()
+    placement = None
+    if arguments.stage_devices:
+        if arguments.architecture != ARCHITECTURE:
+            parser.error("--stage-devices requires staged Pantheon")
+        try:
+            placement = tuple(torch.device(item.strip()) for item in arguments.stage_devices.split(","))
+        except (RuntimeError, ValueError) as error:
+            parser.error(f"invalid stage device: {error}")
+        if len(placement) != 3 or placement[0].type != arguments.device:
+            parser.error("three devices are required and the first must match --device")
+        if any(item.type not in ("cpu", "cuda") for item in placement):
+            parser.error("stage devices must be CPU or CUDA")
+        if any(item.type == "cuda" for item in placement) and not torch.cuda.is_available():
+            parser.error("CUDA stage requested but unavailable")
     if not arguments.prompt:
         parser.error("prompt must not be empty")
     if not 1 <= arguments.max_new_tokens <= 256:
@@ -63,15 +78,23 @@ def main() -> int:
     config = bound_native_65k_config(binding)
     device = torch.device(arguments.device)
     dtype = torch.float32 if arguments.dtype == "float32" else torch.bfloat16
-    model = EngineeringModel(config).to(device="cpu", dtype=dtype)
+    if arguments.architecture == ARCHITECTURE:
+        devices = placement or (device, device, device)
+        model = ThreeStagePantheon.initialize_on_devices(
+            config, (devices[0], devices[1], devices[2]), dtype
+        )
+        fingerprint = model.fingerprint()
+    else:
+        model = EngineeringModel(config).to(device="cpu", dtype=dtype)
+        fingerprint = config.fingerprint()
     state = load_inference_bundle(
         bundle,
         model,
         expected_task_database_identity_sha256=None,
         expected_binding_sha256=binding.binding_sha256,
-        expected_model_fingerprint=config.fingerprint(),
+        expected_model_fingerprint=fingerprint,
     )
-    model = model.to(device=device).eval()
+    model = model.eval() if isinstance(model, ThreeStagePantheon) else model.to(device=device).eval()
     prompt_ids = build_inference_prompt(
         binding,
         task=arguments.task,

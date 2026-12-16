@@ -45,10 +45,19 @@ CUDA device with sufficient free memory, generate that receipt using
 & .\.venv\Scripts\python.exe scripts/preflight_native_model_resources.py --architecture pantheon-three-stage-v1 --output artifacts/preflights/pantheon-three-stage.json
 ```
 
-The guarded controller also requires promoted calibration and the frozen
-training database evidence described in [Guarded native training](guarded-native-training.md).
-Its resource guard currently supports one CUDA device. The original 540M
-preflight cannot establish resource readiness for the three stage model.
+The guarded controller also supports CPU offload. Set `stage_devices` to
+`["cuda", "cpu", "cpu"]` in the plan and generate a matching preflight with
+
+```powershell
+& $python scripts/preflight_native_model_resources.py --architecture pantheon-three-stage-v1 --stage-devices cuda,cpu,cpu --output $newReceipt
+```
+
+The first stage and shared embedding run on CUDA device zero. The other
+stages run on CPU. The guard budgets GPU memory and host memory for their
+respective parameters and estimated AdamW states. This placement can be slow.
+The controller also requires promoted calibration and frozen training database
+evidence described in [Guarded native training](guarded-native-training.md).
+The original 540M preflight cannot establish resource readiness for this model.
 At BF16, weights alone occupy about 2.91 GB. Gradients and AdamW moments bring
 the minimum to about 11.63 GB before activations and temporary allocations.
 The RTX 3070 cannot hold this training configuration on its own.
@@ -57,6 +66,20 @@ Checkpoint inference accepts `--architecture pantheon-three-stage-v1` and the
 matching checkpoint and database arguments. Optional `--stage-devices` on the
 bounded training and checkpoint inference commands accepts three CPU or CUDA
 devices in start, middle and final order. The guarded controller currently
-uses one device. Generation keeps separate attention caches and the previous
+uses CUDA device zero plus optional CPU stages. Generation keeps separate attention caches and the previous
 processed state for the trilinear fusion in each stage. The CPU probe compares
 cached logits with a full causal forward pass.
+## GPU-resident computation with CPU AdamW
+
+The optional `--offloaded-adamw` path keeps all three stacks on CUDA and transfers
+completed gradients to CPU. AdamW moments and gradient accumulation stay on CPU.
+The optimizer uses BF16 moments with BF16 model weights. This mode requires a
+separate resource receipt with `--optimizer-step-probe`, which performs one
+synthetic update and discards the model. It does not produce trained weights.
+
+On the RTX 3070, a 2,048-token synthetic probe completed forward/backward and
+one optimizer step with finite values. Peak CUDA reservation was 4,917,821,440
+bytes. The process reached a 10,787,434,496-byte working set and a
+16,761,692,160-byte committed-memory increment. These measurements apply to the
+tested Windows/PyTorch runtime and available resources. The training guard checks
+physical memory and Windows commit availability again before launch.

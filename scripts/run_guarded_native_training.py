@@ -45,6 +45,12 @@ from bosscrafts_model.tokenizer import (  # noqa: E402
     NativeTokenizerBinding,
     bound_native_65k_config,
 )
+from bosscrafts_model.training_resources import (  # noqa: E402
+    available_host_bytes,
+    guarded_stage_devices,
+    host_memory_status,
+    placement_parameter_counts,
+)
 from scripts.run_bounded_training_trial import build_training_plan  # noqa: E402
 from scripts.run_bounded_training_trial import main as train_chunk
 
@@ -199,6 +205,15 @@ def validate_plan_schema(plan: dict[str, object]) -> None:
         plan_fields.add("architecture")
         if plan["architecture"] != ARCHITECTURE:
             raise ValueError("unsupported native training architecture")
+    if "stage_devices" in plan:
+        plan_fields.add("stage_devices")
+        if plan.get("architecture") != ARCHITECTURE:
+            raise ValueError("stage placement requires staged Pantheon")
+        guarded_stage_devices(plan["stage_devices"])
+    if "offloaded_adamw" in plan:
+        plan_fields.add("offloaded_adamw")
+        if plan["offloaded_adamw"] is not True or plan.get("architecture") != ARCHITECTURE or "stage_devices" in plan:
+            raise ValueError("offloaded AdamW requires GPU-resident staged Pantheon")
     if set(plan) != plan_fields or plan.get("schema_version") != "bosscrafts-native-training-plan-v1":
         raise ValueError("native training plan schema mismatch")
 
@@ -364,19 +379,25 @@ def validate_preflight(
     receipt = read_object(path)
     config = bound_native_65k_config(binding)
     fingerprint, parameter_count = model_identity(plan, binding)
+    placement = (
+        guarded_stage_devices(plan["stage_devices"]) if "stage_devices" in plan else None
+    )
+    offloaded = plan.get("offloaded_adamw") is True
     if (
         receipt.get("schema_version") != "bosscrafts-native-resource-preflight-v1"
         or receipt.get("result") != "pass" or receipt.get("loss_finite") is not True
         or receipt.get("gradients_finite") is not True
         or receipt.get("gradient_checkpointing") is not True
-        or receipt.get("dtype") != "bfloat16" or receipt.get("optimizer_steps") != 0
-        or receipt.get("optimizer_state_measured") is not False
+        or receipt.get("dtype") != "bfloat16" or receipt.get("optimizer_steps") != int(offloaded)
+        or receipt.get("optimizer_state_measured") is not offloaded
+        or receipt.get("offloaded_adamw", False) is not offloaded
         or receipt.get("checkpoint_written") is not False
         or receipt.get("sequence_length") != config.max_sequence
         or receipt.get("target_tokens") != config.max_sequence - 1
         or receipt.get("parameter_count") != parameter_count
         or receipt.get("model_fingerprint") != fingerprint
         or receipt.get("architecture", "engineering") != plan.get("architecture", "engineering")
+        or receipt.get("stage_devices") != (list(placement) if placement else None)
         or receipt.get("binding_sha256") != binding.binding_sha256
         or receipt.get("tokenizer_sha256") != binding.tokenizer_sha256
         or receipt.get("tokenizers_version") != "0.23.2"
@@ -385,7 +406,21 @@ def validate_preflight(
     # The probe excludes AdamW state. Require space for two BF16 moment
     # tensors and a reserve for the single-tensor optimizer's temporaries.
     reserved = integer(receipt.get("peak_cuda_reserved_bytes"), "preflight peak reserved bytes", 1)
-    estimated = reserved + 4 * parameter_count + 512 * 1024 * 1024
+    gpu_parameters = parameter_count
+    if placement:
+        gpu_parameters, cpu_parameters = placement_parameter_counts(config, placement)
+        peak_increment = integer(
+            receipt.get("host_peak_committed_increment_bytes"), "host peak committed increment", 0
+        )
+        host_required = peak_increment + 4 * cpu_parameters + 1024**3
+        if limits["minimum_free_host_bytes"] < host_required:
+            raise ValueError("host memory bound does not cover preflight and CPU AdamW state")
+    if offloaded:
+        peak_working = integer(receipt.get("host_peak_working_set_bytes"), "host peak working set", 1)
+        if limits["minimum_free_host_bytes"] < peak_working + 1024**3:
+            raise ValueError("host memory bound does not cover the measured optimizer working set")
+        integer(receipt.get("host_peak_committed_increment_bytes"), "host peak committed increment", 1)
+    estimated = reserved + (0 if offloaded else 4 * gpu_parameters) + 512 * 1024 * 1024
     if limits["maximum_cuda_allocated_bytes"] < estimated:
         raise ValueError("CUDA limit does not cover preflight, AdamW moments and reserve")
     return receipt
@@ -404,8 +439,12 @@ def check_resources(limits: dict[str, int], run_root: Path, preflight: dict[str,
         raise ValueError("current CUDA device or runtime differs from the approved preflight")
     if free_cuda < limits["minimum_free_cuda_bytes"] or limits["maximum_cuda_allocated_bytes"] > total_cuda:
         raise ValueError("CUDA memory is below the approved resource bounds")
-    if free_host_bytes() < limits["minimum_free_host_bytes"]:
+    if available_host_bytes() < limits["minimum_free_host_bytes"]:
         raise ValueError("available host memory is below the approved resource bound")
+    if preflight.get("offloaded_adamw") is True:
+        _, available_commit = host_memory_status()
+        if available_commit < int(preflight["host_peak_committed_increment_bytes"]) + 1024**3:
+            raise ValueError("available Windows commit is below the measured optimizer bound")
     parent = run_root
     while not parent.exists():
         parent = parent.parent
@@ -445,7 +484,10 @@ def executable_training_sha(plan: dict[str, object]) -> str:
         planned_optimizer_steps=int(params["target_optimizer_steps"]),
         initialization={"type": "random_seed_7"}, adamw_no_foreach=True,
         architecture=str(plan.get("architecture", "engineering")),
+        offloaded_adamw=plan.get("offloaded_adamw") is True,
     )
+    if "stage_devices" in plan:
+        training_plan["stage_devices"] = list(guarded_stage_devices(plan["stage_devices"]))
     return digest(canonical(training_plan))
 
 
@@ -642,9 +684,6 @@ def run(
                 status_path = root / f".chunk-{index:06d}.pending.json"
                 if any(path.exists() for path in (checkpoint, receipt_path, pending, status_path)):
                     raise ValueError("chunk output already exists; inspect before continuing")
-                if previous is not None:
-                    # The trainer atomically replaces this link, leaving the prior checkpoint intact.
-                    os.link(previous, pending)
                 steps = min(int(params["steps_per_chunk"]), target - completed)
                 args = [
                     "--database", str(database), "--checkpoint", str(pending),
@@ -661,8 +700,12 @@ def run(
                 ]
                 if plan.get("architecture") == ARCHITECTURE:
                     args.extend(("--architecture", ARCHITECTURE))
+                if "stage_devices" in plan:
+                    args.extend(("--stage-devices", ",".join(guarded_stage_devices(plan["stage_devices"]))))
+                if plan.get("offloaded_adamw") is True:
+                    args.append("--offloaded-adamw")
                 if previous is not None:
-                    args.append("--resume")
+                    args.extend(("--resume", "--resume-from", str(previous)))
                 train_chunk(args, verified_task_audit=audit, verified_dataset=dataset)
                 status = read_object(status_path)
                 expected_step = completed + steps

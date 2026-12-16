@@ -8,7 +8,6 @@ from typing import Any, TypeGuard, cast
 import torch
 from torch import nn
 
-
 CHECKPOINT_SCHEMA = "bosscrafts-training-checkpoint-v4"
 
 
@@ -165,7 +164,8 @@ def _load_verified_payload(
     checkpoint_path = Path(path).resolve()
     if not checkpoint_path.is_file():
         raise ValueError("training checkpoint does not exist")
-    payload = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
+    # Map the checkpoint instead of allocating a second full copy in host RAM.
+    payload = torch.load(checkpoint_path, map_location="cpu", weights_only=True, mmap=True)
     if type(payload) is not dict or payload.get("schema_version") != CHECKPOINT_SCHEMA:
         raise ValueError("training checkpoint schema mismatch")
     expected = {

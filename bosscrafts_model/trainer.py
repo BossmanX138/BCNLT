@@ -83,9 +83,15 @@ def run_training_steps(
         nonlocal optimizer_steps, pending, gradients_finite, last_learning_rate
         if pending < gradient_accumulation:
             correction = gradient_accumulation / pending
+            scale_gradients = getattr(optimizer, "scale_gradients", None)
+            if callable(scale_gradients):
+                scale_gradients(correction)
             for current in model.parameters():
                 if current.grad is not None:
                     current.grad.mul_(correction)
+        check_gradients = getattr(optimizer, "gradients_finite", None)
+        if callable(check_gradients) and not check_gradients():
+            gradients_finite = False
         for current in model.parameters():
             if current.grad is not None and not bool(
                 torch.isfinite(current.grad).all()
