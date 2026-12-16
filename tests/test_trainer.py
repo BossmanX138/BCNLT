@@ -1,23 +1,23 @@
 from __future__ import annotations
 
-from array import array
 import hashlib
 import importlib
 import importlib.util
 import json
 import math
-from pathlib import Path
 import sqlite3
 import subprocess
 import sys
 import tempfile
 import unittest
 import zlib
+from array import array
+from pathlib import Path
 
 import torch
 
-from bosscrafts_model.config import ModelConfig
 from bosscrafts_model.bcnlt_source_pipeline import PARSER_RUNTIME_IDENTITY_SHA256
+from bosscrafts_model.config import ModelConfig
 from bosscrafts_model.model import EngineeringModel
 from bosscrafts_model.resumable_task_packing import (
     TASK_DATABASE_SCHEMA,
@@ -121,6 +121,21 @@ class TrainerTests(unittest.TestCase):
             reference.parameters(), accumulated.parameters(), strict=True
         ):
             self.assertTrue(torch.allclose(expected, actual, atol=1e-7, rtol=1e-6))
+
+    def test_bounded_training_script_requires_explicit_database_and_checkpoint(self):
+        project_root = Path(__file__).resolve().parents[1]
+        script = project_root / "scripts" / "run_bounded_training_trial.py"
+        completed = subprocess.run(
+            [sys.executable, str(script), "--max-steps", "1"],
+            cwd=project_root,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+        self.assertEqual(completed.returncode, 2)
+        self.assertIn("--database", completed.stderr)
+        self.assertIn("--checkpoint", completed.stderr)
 
     def test_bounded_training_script_checkpoints_and_resumes_after_cursor(self):
         binding = NativeTokenizerBinding.load()

@@ -3,17 +3,16 @@ from __future__ import annotations
 
 import argparse
 import hashlib
-from itertools import chain
 import json
 import math
 import os
-from pathlib import Path
 import sys
 import tempfile
 import time
+from itertools import chain
+from pathlib import Path
 
 import torch
-
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
@@ -31,28 +30,12 @@ from bosscrafts_model.tokenizer import (  # noqa: E402
     bound_native_65k_config,
 )
 from bosscrafts_model.trainer import run_training_steps  # noqa: E402
-from bosscrafts_model.training_schedule import cosine_learning_rate  # noqa: E402
 from bosscrafts_model.training_checkpoint import (  # noqa: E402
     load_model_checkpoint_for_inference,
     load_training_checkpoint,
     save_training_checkpoint,
 )
-
-
-DEFAULT_DATABASE = (
-    PROJECT_ROOT
-    / "artifacts"
-    / "corpora"
-    / "bcnlt-v7-65536-deterministic-clean-v1"
-    / "tasks.sqlite"
-)
-DEFAULT_CHECKPOINT = (
-    PROJECT_ROOT
-    / "artifacts"
-    / "checkpoints"
-    / "bcnlt-v7-bounded-training-trial-v1"
-    / "checkpoint.pt"
-)
+from bosscrafts_model.training_schedule import cosine_learning_rate  # noqa: E402
 
 
 def _write_json_atomic(path: Path, payload: dict[str, object]) -> None:
@@ -90,8 +73,8 @@ def _sha256_file(path: Path) -> str:
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--database", type=Path, default=DEFAULT_DATABASE)
-    parser.add_argument("--checkpoint", type=Path, default=DEFAULT_CHECKPOINT)
+    parser.add_argument("--database", type=Path, required=True)
+    parser.add_argument("--checkpoint", type=Path, required=True)
     parser.add_argument("--status-output", type=Path)
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
     parser.add_argument("--dtype", choices=("float32", "bfloat16"), default="float32")
